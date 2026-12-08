@@ -3,7 +3,6 @@ name: macOS build
 on:
   push:
     branches: [ master, 'claude/**' ]
-  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -14,7 +13,7 @@ jobs:
         include:
           # native Apple Silicon build, Qt 5.15 from Homebrew
           - arch: arm64
-            runner: macos-14
+            runner: macos-15
             qt: homebrew
           # Intel build with the official Qt 5.15.2 (also runs on Apple Silicon via Rosetta)
           - arch: x86_64
