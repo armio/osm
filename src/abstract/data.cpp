@@ -156,6 +156,11 @@ float Data::referenceLevel() const
     return m_levelsData.m_referenceLevel;
 }
 
+bool Data::cumulativeEnergy(const Weighting::Curve, double &, std::uint64_t &) const
+{
+    return false;
+}
+
 void Data::copyTo(Data &dist) const
 {
     std::lock_guard<std::mutex> guard(m_dataMutex);

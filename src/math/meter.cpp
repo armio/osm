@@ -25,7 +25,9 @@ Meter::Meter(unsigned long size) :
     m_data(size), m_weighting(Weighting::Z), m_time(Fast),
     m_size(0),
     m_integrator(0.f),
-    m_peak(0.f)
+    m_peak(0.f),
+    m_cumulativeEnergy(0),
+    m_cumulativeSamples(0)
 {
 }
 
@@ -33,7 +35,9 @@ Meter::Meter(Weighting w, Time time) :
     m_data(DEFAULT_SIZE), m_weighting(w), m_time(time),
     m_size(0),
     m_integrator(0.f),
-    m_peak(0.f)
+    m_peak(0.f),
+    m_cumulativeEnergy(0),
+    m_cumulativeSamples(0)
 {
 
 }
@@ -43,6 +47,8 @@ void Meter::add(const data_t &data) noexcept
     if (std::isnan(d)) {
         d = 0;
     }
+    m_cumulativeEnergy += d;
+    ++m_cumulativeSamples;
 
     data_t p = m_data.replace(d);
     m_integrator -= p ;
@@ -83,6 +89,16 @@ Meter::data_t Meter::dB() const noexcept
 {
     // 20log(sqrt(v)) = 10log(v)
     return 10.f * std::log10(value());
+}
+
+double Meter::cumulativeEnergy() const noexcept
+{
+    return m_cumulativeEnergy;
+}
+
+std::uint64_t Meter::cumulativeSamples() const noexcept
+{
+    return m_cumulativeSamples;
 }
 
 Meter::data_t Meter::peakSquared() const noexcept

@@ -43,10 +43,14 @@ public:
     [[deprecated]] void append(unsigned int i, const Complex &refernce, const Complex &measurement) noexcept;
     [[deprecated]] float value(unsigned int i) const noexcept;
 
+    void reset() noexcept;
     void calculate(Abstract::Data::FTData *dst, FourierTransform *src);
     inline void calculateRR(unsigned int i, FourierTransform *src);
     inline void calculateMM(unsigned int i, FourierTransform *src);
     inline void calculateRM(unsigned int i, FourierTransform *src);
+
+private:
+    static float sanitize(float value) noexcept;
 };
 
 #endif // COHERENCE_H

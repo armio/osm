@@ -224,6 +224,32 @@ float Measurement::referenceLevel() const
 {
     return m_levelMeters.m_reference.dB();
 }
+bool Measurement::cumulativeEnergy(const Weighting::Curve curve, double &sum, std::uint64_t &count) const
+{
+    if (curve < 0 || curve >= static_cast<int>(m_energySum.size()) || curve == Weighting::K) {
+        return false;
+    }
+    std::lock_guard<std::mutex> guard(m_energyMutex);
+    sum   = m_energySum[curve];
+    count = m_energyCount;
+    return true;
+}
+void Measurement::publishEnergy()
+{
+    // called from the audio thread with m_dataMutex held
+    std::array<double, Weighting::Z + 1> sums {};
+    std::uint64_t count = 0;
+    for (auto &curve : Weighting::allCurves) {
+        auto it = m_levelMeters.m_meters.find({curve, Meter::Slow});
+        if (it != m_levelMeters.m_meters.end()) {
+            sums[curve] = it->second.cumulativeEnergy();
+            count = it->second.cumulativeSamples();
+        }
+    }
+    std::lock_guard<std::mutex> guard(m_energyMutex);
+    m_energySum = sums;
+    m_energyCount = count;
+}
 float Measurement::measurementPeak() const
 {
     return m_levelMeters.m_meters.at({Weighting::Z, Meter::Slow}).peakdB();
@@ -510,7 +536,7 @@ void Measurement::writeData(const char *data, qint64 len)
         it += 4;
         offset += 4;
     }
-
+    publishEnergy();
 }
 void Measurement::transform()
 {
@@ -917,6 +943,7 @@ void Measurement::resetAverage() noexcept
     m_phaseLPFs.each(reset);
 
     m_meters.each(reset);
+    m_coherence.reset();
     m_loopBuffer.reset();
     m_levelMeters.reset();
 

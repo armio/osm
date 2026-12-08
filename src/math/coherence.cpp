@@ -116,63 +116,80 @@ GNU_ALIGN void Coherence::calculate(Abstract::Source::FTData *dst, FourierTransf
         CrmAbsVec = _mm_div_ps(CrmAbsVec, CrrmmVec);
         _mm_store_ps(CrmAbs, CrmAbsVec);
 
-        dst[i    ].coherence = CrmAbs[0];
-        dst[i + 1].coherence = CrmAbs[1];
-        dst[i + 2].coherence = CrmAbs[2];
-        dst[i + 3].coherence = CrmAbs[3];
+        dst[i    ].coherence = sanitize(CrmAbs[0]);
+        dst[i + 1].coherence = sanitize(CrmAbs[1]);
+        dst[i + 2].coherence = sanitize(CrmAbs[2]);
+        dst[i + 3].coherence = sanitize(CrmAbs[3]);
     }
 }
 
+void Coherence::reset() noexcept
+{
+    m_subpointer = 0;
+    m_Crr.fill(0);
+    m_Cmm.fill(0);
+    m_Crm.fill(0);
+    m_Gmm.each([](Container::array<float> *a) {
+        a->fill(0.f);
+    });
+    m_Grr.each([](Container::array<float> *a) {
+        a->fill(0.f);
+    });
+    m_Grm.each([](Container::array<Complex> *a) {
+        a->fill(0);
+    });
+}
+
+// A bin with no energy on either channel (e.g. a muted console feed) has undefined coherence:
+// report 0 instead of NaN. The rsqrt approximation can also land slightly above 1.
+float Coherence::sanitize(float value) noexcept
+{
+    if (!std::isfinite(value) || value < 0.f) {
+        return 0.f;
+    }
+    return value > 1.f ? 1.f : value;
+}
+
+// The sums below are recomputed from the stored history every time instead of being kept as
+// running totals (subtract the oldest frame, add the newest). In single precision, running totals
+// pick up rounding error from loud frames that never goes away, so after a long show a bin that
+// becomes quiet can report coherence far above 1 or NaN.
+
 void Coherence::calculateRR(unsigned int i, FourierTransform *src)
 {
-    m_Crr[i    ] -= m_Grr[i    ][m_subpointer];
-    m_Crr[i + 1] -= m_Grr[i + 1][m_subpointer];
-    m_Crr[i + 2] -= m_Grr[i + 2][m_subpointer];
-    m_Crr[i + 3] -= m_Grr[i + 3][m_subpointer];
-
-    m_Grr[i    ][m_subpointer] = src->bf(i    ).absSquared();
-    m_Grr[i + 1][m_subpointer] = src->bf(i + 1).absSquared();
-    m_Grr[i + 2][m_subpointer] = src->bf(i + 2).absSquared();
-    m_Grr[i + 3][m_subpointer] = src->bf(i + 3).absSquared();
-
-    m_Crr[i    ] += m_Grr[i    ][m_subpointer];
-    m_Crr[i + 1] += m_Grr[i + 1][m_subpointer];
-    m_Crr[i + 2] += m_Grr[i + 2][m_subpointer];
-    m_Crr[i + 3] += m_Grr[i + 3][m_subpointer];
+    for (unsigned int k = 0; k < 4; ++k) {
+        auto &history = m_Grr[i + k];
+        history[m_subpointer] = src->bf(i + k).absSquared();
+        float sum = 0.f;
+        for (size_t j = 0; j < m_depth; ++j) {
+            sum += history[j];
+        }
+        m_Crr[i + k] = sum;
+    }
 }
 
 void Coherence::calculateMM(unsigned int i, FourierTransform *src)
 {
-    m_Cmm[i    ] -= m_Gmm[i    ][m_subpointer];
-    m_Cmm[i + 1] -= m_Gmm[i + 1][m_subpointer];
-    m_Cmm[i + 2] -= m_Gmm[i + 2][m_subpointer];
-    m_Cmm[i + 3] -= m_Gmm[i + 3][m_subpointer];
-
-    m_Gmm[i    ][m_subpointer] = src->af(i    ).absSquared();
-    m_Gmm[i + 1][m_subpointer] = src->af(i + 1).absSquared();
-    m_Gmm[i + 2][m_subpointer] = src->af(i + 2).absSquared();
-    m_Gmm[i + 3][m_subpointer] = src->af(i + 3).absSquared();
-
-    m_Cmm[i    ] += m_Gmm[i    ][m_subpointer];
-    m_Cmm[i + 1] += m_Gmm[i + 1][m_subpointer];
-    m_Cmm[i + 2] += m_Gmm[i + 2][m_subpointer];
-    m_Cmm[i + 3] += m_Gmm[i + 3][m_subpointer];
+    for (unsigned int k = 0; k < 4; ++k) {
+        auto &history = m_Gmm[i + k];
+        history[m_subpointer] = src->af(i + k).absSquared();
+        float sum = 0.f;
+        for (size_t j = 0; j < m_depth; ++j) {
+            sum += history[j];
+        }
+        m_Cmm[i + k] = sum;
+    }
 }
 
 void Coherence::calculateRM(unsigned int i, FourierTransform *src)
 {
-    m_Crm[i    ] -= m_Grm[i    ][m_subpointer];
-    m_Crm[i + 1] -= m_Grm[i + 1][m_subpointer];
-    m_Crm[i + 2] -= m_Grm[i + 2][m_subpointer];
-    m_Crm[i + 3] -= m_Grm[i + 3][m_subpointer];
-
-    m_Grm[i    ][m_subpointer] = src->bf(i    ).conjugate() * src->af(i    );
-    m_Grm[i + 1][m_subpointer] = src->bf(i + 1).conjugate() * src->af(i + 1);
-    m_Grm[i + 2][m_subpointer] = src->bf(i + 2).conjugate() * src->af(i + 2);
-    m_Grm[i + 3][m_subpointer] = src->bf(i + 3).conjugate() * src->af(i + 3);
-
-    m_Crm[i    ] += m_Grm[i    ][m_subpointer];
-    m_Crm[i + 1] += m_Grm[i + 1][m_subpointer];
-    m_Crm[i + 2] += m_Grm[i + 2][m_subpointer];
-    m_Crm[i + 3] += m_Grm[i + 3][m_subpointer];
+    for (unsigned int k = 0; k < 4; ++k) {
+        auto &history = m_Grm[i + k];
+        history[m_subpointer] = src->bf(i + k).conjugate() * src->af(i + k);
+        Complex sum(0);
+        for (size_t j = 0; j < m_depth; ++j) {
+            sum += history[j];
+        }
+        m_Crm[i + k] = sum;
+    }
 }
