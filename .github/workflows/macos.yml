@@ -1,0 +1,109 @@
+name: macOS build
+
+on:
+  push:
+    branches: [ master, 'claude/**' ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # native Apple Silicon build, Qt 5.15 from Homebrew
+          - arch: arm64
+            runner: macos-14
+            qt: homebrew
+          # Intel build with the official Qt 5.15.2 (also runs on Apple Silicon via Rosetta)
+          - arch: x86_64
+            runner: macos-15-intel
+            qt: official
+
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      GRAPH_BACKEND: METAL
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # tags, for the version string
+
+      - name: Install Qt 5.15 (Homebrew)
+        if: matrix.qt == 'homebrew'
+        run: |
+          brew install qt@5
+          echo "$(brew --prefix qt@5)/bin" >> "$GITHUB_PATH"
+
+      - name: Install Qt 5.15.2 (official)
+        if: matrix.qt == 'official'
+        run: |
+          python3 -m pip install --user --break-system-packages aqtinstall || python3 -m pip install --user aqtinstall
+          python3 -m aqt install-qt mac desktop 5.15.2 clang_64 --outputdir "$HOME/Qt"
+          echo "$HOME/Qt/5.15.2/clang_64/bin" >> "$GITHUB_PATH"
+
+      - name: Metal toolchain
+        run: |
+          xcodebuild -version
+          if ! xcrun -sdk macosx metal -v >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain || true
+          fi
+          xcrun -sdk macosx metal -v
+
+      - name: Build
+        run: |
+          qmake -v
+          mkdir build && cd build
+          qmake ../OpenSoundMeter.pro CONFIG+=release CONFIG-=debug
+          make -j"$(sysctl -n hw.ncpu)"
+          test -x OpenSoundMeter.app/Contents/MacOS/OpenSoundMeter
+          lipo -info OpenSoundMeter.app/Contents/MacOS/OpenSoundMeter
+
+      - name: Bundle Qt and sign
+        working-directory: build
+        run: |
+          macdeployqt OpenSoundMeter.app -qmldir=../qml -always-overwrite
+          # nothing may still point at Homebrew or the build machine's Qt
+          bad=0
+          while IFS= read -r f; do
+            if file "$f" | grep -q 'Mach-O'; then
+              if otool -L "$f" | tail -n +2 | grep -E '/opt/homebrew|/usr/local|/Users/runner|Qt/5\.15' ; then
+                echo "::error::$f links outside the bundle"; bad=1
+              fi
+            fi
+          done < <(find OpenSoundMeter.app -type f)
+          test "$bad" = 0
+          # ad-hoc signature (no Apple developer account): required to run on Apple Silicon
+          codesign --force --deep --sign - --entitlements ../info.entitlements OpenSoundMeter.app
+          codesign --verify --deep --strict --verbose=2 OpenSoundMeter.app
+
+      - name: Package dmg
+        working-directory: build
+        run: |
+          VERSION="$(git describe --tags --always)"
+          NAME="OpenSoundMeter-${VERSION}-macOS-${{ matrix.arch }}"
+          mkdir dmg && cp -R OpenSoundMeter.app dmg/ && ln -s /Applications dmg/Applications
+          hdiutil create -volname "Open Sound Meter" -srcfolder dmg -ov -format UDZO "$NAME.dmg"
+          echo "DMG_NAME=$NAME" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.DMG_NAME }}
+          path: build/${{ env.DMG_NAME }}.dmg
+          if-no-files-found: error
+
+      - name: Smoke test (launch for 15 s)
+        continue-on-error: true
+        working-directory: build
+        run: |
+          ./OpenSoundMeter.app/Contents/MacOS/OpenSoundMeter > run.log 2>&1 &
+          pid=$!
+          sleep 15
+          if kill -0 "$pid" 2>/dev/null; then
+            echo "still running after 15 s"; kill "$pid"
+          else
+            wait "$pid"; echo "::warning::exited early with status $?"
+          fi
+          tail -n 40 run.log
