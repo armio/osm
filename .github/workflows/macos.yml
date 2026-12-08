@@ -109,7 +109,12 @@ jobs:
           VERSION="$(git describe --tags --always)"
           NAME="OpenSoundMeter-${VERSION}-macOS-${{ matrix.arch }}"
           mkdir dmg && cp -R OpenSoundMeter.app dmg/ && ln -s /Applications dmg/Applications
-          hdiutil create -volname "Open Sound Meter" -srcfolder dmg -ov -format UDZO "$NAME.dmg"
+          # hdiutil on hosted runners intermittently fails with "Resource busy"
+          for attempt in 1 2 3 4 5; do
+            hdiutil create -volname "Open Sound Meter" -srcfolder dmg -ov -format UDZO "$NAME.dmg" && break
+            [ "$attempt" = 5 ] && exit 1
+            echo "hdiutil failed (attempt $attempt), retrying"; sleep $((attempt * 5))
+          done
           echo "DMG_NAME=$NAME" >> "$GITHUB_ENV"
 
       - name: Smoke test (launch for 15 s without the build machine's Qt)
