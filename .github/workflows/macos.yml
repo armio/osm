@@ -79,8 +79,28 @@ jobs:
             fi
           done < <(find OpenSoundMeter.app -type f)
           test "$bad" = 0
-          # ad-hoc signature (no Apple developer account): required to run on Apple Silicon
-          codesign --force --deep --sign - --entitlements ../info.entitlements OpenSoundMeter.app
+          # Ad-hoc signature (no Apple developer account). Apple Silicon refuses to
+          # load any library without a valid signature, and macdeployqt's path
+          # rewriting invalidates the signatures Homebrew ships. codesign --deep
+          # doesn't reach the loose dylibs in PlugIns/*/, so sign every Mach-O
+          # file inside-out, then the frameworks, then the app.
+          macho=()
+          while IFS= read -r f; do
+            if file "$f" | grep -q 'Mach-O'; then macho+=("$f"); fi
+          done < <(find OpenSoundMeter.app/Contents -type f ! -path '*/Contents/MacOS/*')
+          for f in "${macho[@]}"; do codesign --force --sign - "$f"; done
+          for fw in OpenSoundMeter.app/Contents/Frameworks/*.framework; do
+            if [ -e "$fw" ]; then codesign --force --sign - "$fw"; fi
+          done
+          codesign --force --sign - --entitlements ../info.entitlements OpenSoundMeter.app
+          # every library has to check out on its own, not just the bundle
+          bad=0
+          for f in "${macho[@]}" OpenSoundMeter.app/Contents/Frameworks/*.framework; do
+            case "$f" in *.framework/*) continue;; esac   # checked via its framework
+            [ -e "$f" ] || continue
+            codesign --verify --strict "$f" || { echo "::error::$f: invalid signature"; bad=1; }
+          done
+          test "$bad" = 0
           codesign --verify --deep --strict --verbose=2 OpenSoundMeter.app
 
       - name: Package dmg
@@ -114,6 +134,12 @@ jobs:
           echo "---- app output ----"
           tail -n 80 run.log
           if [ "$status" != 0 ]; then
+            echo "---- why Qt plugins failed to load (QT_DEBUG_PLUGINS) ----"
+            QT_DEBUG_PLUGINS=1 ./OpenSoundMeter.app/Contents/MacOS/OpenSoundMeter > debug.log 2>&1 &
+            dpid=$!
+            for i in $(seq 10); do kill -0 "$dpid" 2>/dev/null || break; sleep 1; done
+            kill "$dpid" 2>/dev/null; wait "$dpid" 2>/dev/null
+            grep -iE 'cannot load|dlopen|not valid|signature|library not loaded|incompatible|mismatch|symbol not found' debug.log | head -n 40
             echo "---- crash report ----"
             sleep 5   # ReportCrash writes the report asynchronously
             report="$(ls -t "$HOME"/Library/Logs/DiagnosticReports/OpenSoundMeter* 2>/dev/null | head -n 1)"
