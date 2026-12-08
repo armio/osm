@@ -64,21 +64,68 @@ jobs:
         working-directory: build
         run: |
           macdeployqt OpenSoundMeter.app -qmldir=../qml -always-overwrite
-          # nothing may still load from Homebrew or the build machine's Qt.
-          # A dylib's own install name (LC_ID_DYLIB) is listed first by otool -L;
-          # macdeployqt leaves it as-is for plugins and it is never used to load
-          # anything, so it is excluded.
+          APP=OpenSoundMeter.app
+          FW=$APP/Contents/Frameworks
+          machos() {
+            find "$APP" -type f | while IFS= read -r f; do
+              if file "$f" | grep -q 'Mach-O'; then echo "$f"; fi
+            done
+          }
+          # what a file loads; a dylib's own install name (LC_ID_DYLIB), which
+          # otool -L lists first and which never loads anything, is left out
+          deps() {
+            local self; self="$(otool -D "$1" | tail -n +2)"
+            otool -L "$1" | tail -n +2 | awk '{print $1}' | grep -vxF "${self:-<none>}" || true
+          }
+
+          # macdeployqt doesn't follow @rpath dependencies of the libraries it
+          # copies (Homebrew's libbrotlidec -> @rpath/libbrotlicommon.1.dylib).
+          # Copy them in and point the references at the bundled copy; repeat
+          # until nothing new turns up.
+          brew_prefix="$(brew --prefix 2>/dev/null || true)"
+          while :; do
+            added=0
+            while IFS= read -r f; do
+              while IFS= read -r dep; do
+                case "$dep" in @rpath/*/*) continue;; @rpath/*) ;; *) continue;; esac
+                name="${dep#@rpath/}"
+                if [ ! -e "$FW/$name" ]; then
+                  src=""
+                  for d in "$brew_prefix/lib" "$brew_prefix"/opt/*/lib; do
+                    if [ -e "$d/$name" ]; then src="$d/$name"; break; fi
+                  done
+                  if [ -z "$src" ]; then echo "::error::${f#$APP/} needs $dep, not found"; exit 1; fi
+                  echo "bundling $src (needed by ${f#$APP/})"
+                  cp -L "$src" "$FW/$name"
+                  chmod u+w "$FW/$name"
+                  install_name_tool -id "@executable_path/../Frameworks/$name" "$FW/$name"
+                  added=1
+                fi
+                install_name_tool -change "$dep" "@executable_path/../Frameworks/$name" "$f"
+              done < <(deps "$f")
+            done < <(machos)
+            if [ "$added" = 0 ]; then break; fi
+          done
+
+          # every reference has to resolve to a file inside the app, or to macOS
           bad=0
           while IFS= read -r f; do
-            if file "$f" | grep -q 'Mach-O'; then
-              self_id="$(otool -D "$f" | tail -n +2)"
-              if otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -vxF "${self_id:-<none>}" \
-                   | grep -E '/opt/homebrew|/usr/local|/Users/runner|Qt/5\.15' ; then
-                echo "::error::$f links outside the bundle"; bad=1
+            while IFS= read -r dep; do
+              case "$dep" in
+                /usr/lib/*|/System/*) continue;;
+                @rpath/*)           p="$FW/${dep#@rpath/}";;
+                @executable_path/*) p="$APP/Contents/MacOS/${dep#@executable_path/}";;
+                @loader_path/*)     p="$(dirname "$f")/${dep#@loader_path/}";;
+                *)                  p="";;
+              esac
+              if [ -z "$p" ] || [ ! -e "$p" ]; then
+                echo "::error::${f#$APP/} -> $dep does not resolve inside the app"; bad=1
               fi
-            fi
-          done < <(find OpenSoundMeter.app -type f)
+            done < <(deps "$f")
+          done < <(machos)
           test "$bad" = 0
+          echo "main executable rpaths:"
+          otool -l "$APP/Contents/MacOS/OpenSoundMeter" | awk '/LC_RPATH/ {getline; getline; print "  " $2}'
           # Ad-hoc signature (no Apple developer account). Apple Silicon refuses to
           # load any library without a valid signature, and macdeployqt's path
           # rewriting invalidates the signatures Homebrew ships. codesign --deep
