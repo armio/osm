@@ -64,11 +64,16 @@ jobs:
         working-directory: build
         run: |
           macdeployqt OpenSoundMeter.app -qmldir=../qml -always-overwrite
-          # nothing may still point at Homebrew or the build machine's Qt
+          # nothing may still load from Homebrew or the build machine's Qt.
+          # A dylib's own install name (LC_ID_DYLIB) is listed first by otool -L;
+          # macdeployqt leaves it as-is for plugins and it is never used to load
+          # anything, so it is excluded.
           bad=0
           while IFS= read -r f; do
             if file "$f" | grep -q 'Mach-O'; then
-              if otool -L "$f" | tail -n +2 | grep -E '/opt/homebrew|/usr/local|/Users/runner|Qt/5\.15' ; then
+              self_id="$(otool -D "$f" | tail -n +2)"
+              if otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -vxF "${self_id:-<none>}" \
+                   | grep -E '/opt/homebrew|/usr/local|/Users/runner|Qt/5\.15' ; then
                 echo "::error::$f links outside the bundle"; bad=1
               fi
             fi
