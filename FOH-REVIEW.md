@@ -2,6 +2,8 @@
 
 Reviewed fork: `armio/osm` at `1e08de2` (matches upstream `psmokotnin/osm` tag v1.5.2, 2025-09-13).
 
+**Update, 2026-12-09:** the Leq problems (1.1) and the coherence drift (1.2) are fixed on `master` ([PR #2](https://github.com/armio/osm/pull/2), merge `91ce0d1`). Everything not marked **[fixed]** still describes the code as reviewed.
+
 The goal was to judge whether it can be trusted at front-of-house during live shows. FOH use here means three things:
 
 - a live transfer function, with the console feed as reference and a measurement mic;
@@ -19,6 +21,7 @@ The goal was to judge whether it can be trusted at front-of-house during live sh
 - **[tested]** reproduced with the project's own code.
 - **[verified]** confirmed by reading the full code path.
 - **[reported]** found by a parallel reviewer and spot-checked, but not every path re-traced.
+- **[fixed]** fixed in this fork since the review. The original finding is kept for reference, followed by what changed.
 
 ---
 
@@ -29,9 +32,12 @@ The goal was to judge whether it can be trusted at front-of-house during live sh
 - Measurement and reference come from the same audio frame, so they can't drift apart in normal operation.
 - Averaging (the default LPF mode), FFT and windowing are reasonable.
 - A-weighting is within IEC class 1 tolerance at 48 kHz.
+- Coherence stays accurate over multi-hour runs (since the fix in 1.2).
 - It built cleanly and ran stably.
 
-**Don't trust it as your compliance Leq meter**, and know its failure modes:
+**Leq is now fit for tracking exposure during a show.** Since the fix in 1.1 it integrates every sample and reads correctly from the first second. It is still not a certified sound level meter (see 1.7 and 1.8), so where a legal limit is enforced, use a class 1 meter for the official number.
+
+**Know its failure modes:**
 
 - When an input dies, it can **freeze silently**.
 - Its **remote server has no security**.
@@ -43,7 +49,7 @@ Most of these are straightforward to fix in the fork.
 
 ## 1. Issues that affect numbers you would act on
 
-### 1.1 Leq reads low, sometimes by a lot [tested]
+### 1.1 Leq read low, sometimes by a lot [tested] [fixed]
 
 `src/math/leq.cpp`, `src/math/integration_tree.cpp`, `src/chart/meterplot.cpp:341`, `src/chart/opengl/levelseriesrenderer.cpp:108`
 
@@ -60,7 +66,25 @@ Most of these are straightforward to fix in the fork.
 - **It is sampled, not integrated.** Once per second it takes the current *Fast* value, which is a 125 ms window. So the Leq is built from 12.5% of the audio. On a steady signal that averages out; on music it is noisy, and it is not an integrating Leq.
 - **The level-history chart's Leq is computed inside the OpenGL render function.** If that chart isn't being redrawn, it doesn't advance. The meter-widget Leq uses a 1 s GUI timer instead.
 
-### 1.2 Coherence goes wrong after long runs [tested on a line-for-line copy]
+**Fixed in `43924eb`:**
+
+- **Every sample is integrated.** The measurement keeps running totals of weighted energy and sample count for each weighting curve. Each Leq takes the difference once a second.
+- **Time comes from the audio itself.** The number of seconds added is the number of samples received divided by the sample rate. A paused measurement, or a chart that wasn't redrawn for a while, no longer skews the result. The chart's Leq is fixed in both the OpenGL renderer and the Metal renderer used on macOS.
+- **Correct while the window fills.** Until the window is full, the Leq averages over the seconds collected so far. The meter shows "--" until the first second is in.
+- **The 120-minute window keeps all 7,200 seconds.** The integration tree is now deep enough for them (room for 8,192 one-second slots, up from 4,096).
+- **What restarts it:** changing the source, the weighting curve or the window length.
+- **Stored and remote sources** have no running totals. For them the Leq adds the Slow (1 s) level once a second, which still covers the whole signal.
+
+Same tests, project code:
+
+| Test | Before | After |
+|---|---|---|
+| Steady −20 dB after 1 min (15 / 60 / 120-min windows) | −31.8 / −37.8 / −40.8 | −20.00 |
+| Steady −20 dB, 120-min window, after 120 min | −22.45 | −20.00 |
+| Bursty program: 125 ms at −10 dB each second, otherwise −40 dB (true Leq −19.00) | −40.00 | −19.00 |
+| 30 s pause in the measurement | not tested | not counted as silence |
+
+### 1.2 Coherence went wrong after long runs [tested on a line-for-line copy] [fixed]
 
 `src/math/coherence.cpp:86-170`
 
@@ -70,7 +94,7 @@ Coherence is kept as running sums in single-precision floats: each tick subtract
 
 A simulation of one frequency bin (depth 21, 12.5 updates/s) with perfectly coherent signals, so the true value is 1.000:
 
-| Scenario | Result |
+| Scenario | Result as reviewed |
 |---|---|
 | 3 h of music, then that bin 60 dB quieter | coherence of 22.7, or NaN in 424 frames |
 | 0.5 h, then 60 dB quieter | 0.92–1.29 |
@@ -78,7 +102,13 @@ A simulation of one frequency bin (depth 21, 12.5 updates/s) with perfectly cohe
 
 A 60–80 dB drop in a bin is normal between songs, especially on a console feed that goes to digital silence. Coherence also fades or blanks the magnitude trace (`magnitudeseriesrenderer.cpp`), so the trace can go wrong too.
 
-**Fix:** recompute the 21-frame sum directly each tick, or keep the sums in double precision.
+**Fixed in `43924eb`:**
+
+- Each update now sums the 21-frame history directly, so no rounding error builds up.
+- A bin with no signal reads 0 instead of NaN, and values are capped at 1.
+- *Reset average* now clears coherence too.
+
+With the project's code, all the scenarios above now read 1.000. Uncorrelated noise reads 0.19 (about 0.2 is expected with 21 frames), and a silent reference reads 0.
 
 ### 1.3 A silent reference ruins FIFO phase averaging until you reset [tested]
 
@@ -248,12 +278,13 @@ They are 125 ms and 1 s rectangular moving averages, not exponential time consta
 
 ## 5. Build notes
 
-- Builds cleanly on Ubuntu 24.04 / Qt 5.15.13 / GCC. There were 47 warnings, mostly harmless. One is a real fall-through at `levelseriesrenderer.cpp:108` (RMS falls into the Leq branch; harmless in practice).
+- Builds cleanly on Ubuntu 24.04 / Qt 5.15.13 / GCC. There were 47 warnings, mostly harmless. One is a real fall-through at `levelseriesrenderer.cpp:108` (RMS falls into the Leq branch; harmless in practice). **[fixed]** in `43924eb`, in both the OpenGL and Metal renderers.
 - **At run time it needs the Qt Quick Controls 1 QML module** (`qml-module-qtquick-controls`), plus the usual Controls 2, Dialogs, Layouts and GraphicalEffects modules.
 - **Every Linux build** runs `linuxdeployosm.sh` as a post-link step. It runs `make clean` and **downloads and runs `linuxdeployqt` from GitHub**. So every build is a full rebuild with a network fetch. Remove that step from `OpenSoundMeter.pro:532-535` for development builds.
 - ASIO support is only compiled if the Steinberg ASIO SDK sits next to the repo (`../asiosdk`).
 - The README still says v1.4.1.
 - Smoke test: the app started, handled the missing sound card ("Audio device not found"), and ran without crashing.
+- **macOS (added since the review):** `.github/workflows/macos.yml` builds Apple Silicon (arm64) and Intel (x86_64) `.dmg` files on every push to `master`. Each build is launch-tested on a machine with no Qt installed. The arm64 build uses Homebrew's `qt@5`, which Homebrew will disable on 2027-05-19; after that the arm64 job needs another source of Qt 5.15.
 
 ---
 
@@ -262,13 +293,15 @@ They are 125 ms and 1 s rectangular moving averages, not exponential time consta
 1. **Use one interface for the mic and the console feed.** They then share a clock, so the measurement stays aligned. Avoid "Loop" (generator as reference) for live measurement.
 2. **Plug in the interface before launching or loading a project.** Then check the M and R channel assignments.
 3. **Keep the default LPF averaging.** If you use FIFO, press *reset average* after any silence on the reference.
-4. **Restart a measurement after long runs.** For multi-hour shows, change the FFT size and back, or restart the measurement during a break, to clear coherence drift.
-5. **Run at 48 kHz** for SPL work, and calibrate at the rate you will use.
-6. **Use RMS (Slow) for trends; don't use the built-in Leq for compliance.** If you must use it, start it at least 15 minutes before the period you care about, and never use the 120-minute window.
-7. **Watch for frozen meters.** A level that never moves means the input has died. Restart the app after any interface glitch, especially on Windows and Linux.
-8. **Keep the delay under about 1.25 s at 48 kHz, or 0.6 s at 96 kHz.**
-9. **Remote:** private network only, server off when not in use, remote generator off.
-10. **Generator:**
+4. **Run at 48 kHz** for SPL work, and calibrate at the rate you will use.
+5. **Start the Leq when the period you care about starts** (doors or the first song): switch the meter to Leq then.
+    - Don't change its source, weighting or window during the show; each of those restarts it.
+    - It is not kept when the app restarts.
+    - Use RMS (Slow) for moment-to-moment trends, and a class 1 meter for the official number where a legal limit is enforced.
+6. **Watch for frozen meters.** A level that never moves means the input has died. Restart the app after any interface glitch, especially on Windows and Linux.
+7. **Keep the delay under about 1.25 s at 48 kHz, or 0.6 s at 96 kHz.**
+8. **Remote:** private network only, server off when not in use, remote generator off.
+9. **Generator:**
     - Keep a muted console channel between it and the PA.
     - Check the type and level before turning it on.
     - Never change type while it is running.
@@ -276,16 +309,16 @@ They are 125 ms and 1 s rectangular moving averages, not exponential time consta
 
 ## 7. Suggested fixes for the fork (highest value first)
 
-| # | Fix | Effort |
-|---|---|---|
-| 1 | Leq: divide by elapsed samples until the window fills; size the tree for 7200 s; feed it from a true 1 s integrator on the measurement thread, not from the Fast meter or the renderer | small |
-| 2 | Coherence: sum the depth-21 history directly, or keep running sums in double and reset them in `resetAverage` | small |
-| 3 | Input health: a watchdog that flags a measurement when no samples arrive for more than 500 ms; fix ALSA `ENODEV`/error handling (don't call callbacks on failed reads); WASAPI/ASIO error propagation | medium |
-| 4 | `checkChannels`: don't rewrite routing when the device is missing; fix the `>`/`>=` checks | small |
-| 5 | Phase NaN guard for a zero reference (FIFO path) | tiny |
-| 6 | Generator: about 50 ms fade in/out on enable, disable, type change and gain steps; clamp gain to 0 dB or less in C++; level-match the noise types; fix Burst (zero-mean bursts); disallow 0 Hz | medium |
-| 7 | Remote: bind to a chosen interface; pairing token; validate enums, ranges and length fields; property allowlist; catch exceptions on the network thread | medium |
-| 8 | Delay: clamp the UI to the buffer capacity, or grow the buffers to 2^18 | tiny |
-| 9 | Weighting: normalise the gain at 1 kHz for any sample rate | tiny |
-| 10 | Calibration parser: accept spaces and semicolons; sort rows; skip duplicates | tiny |
-| 11 | Build: make the linuxdeployqt step opt-in | tiny |
+| # | Fix | Effort | Status |
+|---|---|---|---|
+| 1 | Leq: divide by elapsed samples until the window fills; size the tree for 7200 s; feed it from a true 1 s integrator on the measurement thread, not from the Fast meter or the renderer | small | **Done** ([PR #2](https://github.com/armio/osm/pull/2)) |
+| 2 | Coherence: sum the depth-21 history directly, or keep running sums in double and reset them in `resetAverage` | small | **Done** ([PR #2](https://github.com/armio/osm/pull/2)) |
+| 3 | Input health: a watchdog that flags a measurement when no samples arrive for more than 500 ms; fix ALSA `ENODEV`/error handling (don't call callbacks on failed reads); WASAPI/ASIO error propagation | medium | Open |
+| 4 | `checkChannels`: don't rewrite routing when the device is missing; fix the `>`/`>=` checks | small | Open |
+| 5 | Phase NaN guard for a zero reference (FIFO path) | tiny | Open |
+| 6 | Generator: about 50 ms fade in/out on enable, disable, type change and gain steps; clamp gain to 0 dB or less in C++; level-match the noise types; fix Burst (zero-mean bursts); disallow 0 Hz | medium | Open |
+| 7 | Remote: bind to a chosen interface; pairing token; validate enums, ranges and length fields; property allowlist; catch exceptions on the network thread | medium | Open |
+| 8 | Delay: clamp the UI to the buffer capacity, or grow the buffers to 2^18 | tiny | Open |
+| 9 | Weighting: normalise the gain at 1 kHz for any sample rate | tiny | Open |
+| 10 | Calibration parser: accept spaces and semicolons; sort rows; skip duplicates | tiny | Open |
+| 11 | Build: make the linuxdeployqt step opt-in | tiny | Open |
