@@ -132,6 +132,9 @@ QString MeterPlot::dBValue() const
         level = m_source->peak(curve(), time()) - m_source->level(curve(), time());
         break;
     case Leq:
+        if (!m_leq.valid()) {
+            return "--";
+        }
         level = m_leq.value() + SPL_OFFSET;
         break;
     case Gain:
@@ -340,7 +343,8 @@ void MeterPlot::sourceReadyRead()
 void MeterPlot::timeReadyRead()
 {
     if (m_source && m_source->active() && m_type == Leq) {
-        m_leq.addOneSecondValue(m_source->level(curve(), Meter::Time::Fast));
+        auto elapsed = m_leqTimer.isValid() ? m_leqTimer.restart() : (m_leqTimer.start(), 1000);
+        m_leq.update(m_source.get(), m_source->sampleRate(), curve(), elapsed);
         emit valueChanged();
     } else if (m_type == Time) {
         emit valueChanged();
@@ -371,6 +375,10 @@ void MeterPlot::setType(const Type &type)
     emit valueChanged();
     emit timeChanged(timeName());
 
+    if (m_type == Leq) {
+        m_leq.reset();
+        m_leqTimer.invalidate();
+    }
     if (m_type == Time || m_type == Leq) {
         m_timer.start();
     } else {

@@ -22,6 +22,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#include <cstdint>
 
 #include "abstract/levelsdata.h"
 #include "math/complex.h"
@@ -71,6 +72,13 @@ struct Data {
     virtual float   level(const Weighting::Curve curve = Weighting::Z, const Meter::Time time = Meter::Fast) const;
     virtual float   peak( const Weighting::Curve curve = Weighting::Z, const Meter::Time time = Meter::Fast) const;
     virtual float   referenceLevel() const;
+
+    /**
+     * Running totals of weighted energy for Leq: sum of squared weighted samples and their count,
+     * monotonic since the source was created. Returns false if the source can't provide them
+     * (stored or remote data), in which case callers fall back to level().
+     */
+    virtual bool    cumulativeEnergy(const Weighting::Curve curve, double &sum, std::uint64_t &count) const;
 
     void            copyTo(Data &dist) const;
     void            setFrequencyDomainData(std::vector<FTData> &&data);

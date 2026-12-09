@@ -106,13 +106,19 @@ void LevelSeriesRenderer::renderSeries()
                 }
                 m_history.push_back( {time, level});
             }
+            break;
         case LevelPlot::Type::Leq:
+            // Leq integrates the source's running energy totals, so nothing is lost
+            // even if this chart isn't redrawn for a while
             if (m_timer.elapsed() >= 1000) {
-                auto time = static_cast<float>(m_timer.restart()) / 1000.f;
-                m_leq.addOneSecondValue(m_source->level(m_curve, Meter::Time::Fast));
-                auto level = m_leq.value() + LevelPlot::SPL_OFFSET;
-                m_history.push_back( {time, level});
+                auto elapsed = m_timer.restart();
+                m_leq.update(m_source.get(), m_source->sampleRate(), m_curve, elapsed);
+                if (m_leq.valid()) {
+                    auto level = m_leq.value() + LevelPlot::SPL_OFFSET;
+                    m_history.push_back( {static_cast<float>(elapsed) / 1000.f, level});
+                }
             }
+            break;
         }
     }
 

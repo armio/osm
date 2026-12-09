@@ -18,6 +18,8 @@
 #ifndef MEASUREMENT_H
 #define MEASUREMENT_H
 
+#include <array>
+#include <mutex>
 #include <QObject>
 #include <QTimer>
 #include <QThread>
@@ -101,6 +103,7 @@ public:
     float level(const Weighting::Curve curve = Weighting::Z, const Meter::Time time = Meter::Fast) const override;
     float peak(const Weighting::Curve curve = Weighting::Z, const Meter::Time time = Meter::Fast) const override;
     float referenceLevel() const override;
+    bool cumulativeEnergy(const Weighting::Curve curve, double &sum, std::uint64_t &count) const override;
 
     float measurementPeak() const;
     float referencePeak() const;
@@ -170,6 +173,13 @@ private:
         void addToReference(const float &value);
         void reset();
     } m_levelMeters;
+
+    //! Snapshot of the level meters' running energy totals, published once per audio buffer
+    //! so readers on other threads get a consistent sum/count pair without taking m_dataMutex.
+    mutable std::mutex m_energyMutex;
+    std::array<double, Weighting::Z + 1> m_energySum {};
+    std::uint64_t m_energyCount = 0;
+    void publishEnergy();
 
     FourierTransform m_dataFT;
     Deconvolution m_deconvolution, m_delayFinder;

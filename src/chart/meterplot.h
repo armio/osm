@@ -19,6 +19,7 @@
 #define CHART_METERPLOT_H
 
 #include <QTimer>
+#include <QElapsedTimer>
 #include "levelobject.h"
 #include "abstract/source.h"
 #include "math/leq.h"
@@ -129,6 +130,7 @@ private:
     SourceList *m_sourceList;
     Settings   *m_settings;
     QTimer m_timer;
+    QElapsedTimer m_leqTimer;
     Type m_type;
     math::Leq m_leq;
     QMetaObject::Connection m_sourceConnection;

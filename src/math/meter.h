@@ -21,6 +21,7 @@
 #include <queue>
 #include <map>
 #include <vector>
+#include <cstdint>
 #include <QVariant>
 #include "container/circular.h"
 #include "weighting.h"
@@ -44,6 +45,11 @@ public:
     data_t peakdB() const noexcept;
     void  reset() noexcept;
 
+    //! Running totals since construction, never reset: sum of weighted squared samples and sample count.
+    //! Leq consumers read the difference between two calls, so the whole signal is integrated.
+    double        cumulativeEnergy() const noexcept;
+    std::uint64_t cumulativeSamples() const noexcept;
+
     void setSampleRate(unsigned int sampleRate);
     static constexpr Time allTimes[] = {Fast, Slow};
 
@@ -57,6 +63,8 @@ private:
     Time m_time;
     unsigned long m_size;
     data_t m_integrator, m_peak;
+    double m_cumulativeEnergy;
+    std::uint64_t m_cumulativeSamples;
 
     static const std::map<Time, QString> m_timeMap;
 };

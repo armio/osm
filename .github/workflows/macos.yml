@@ -1,0 +1,227 @@
+name: macOS build
+
+on:
+  push:
+    branches: [ master, 'claude/**' ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # native Apple Silicon build, Qt 5.15 from Homebrew
+          - arch: arm64
+            runner: macos-15
+            qt: homebrew
+          # Intel build with the official Qt 5.15.2 (also runs on Apple Silicon via Rosetta)
+          - arch: x86_64
+            runner: macos-15-intel
+            qt: official
+
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      GRAPH_BACKEND: METAL
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # tags, for the version string
+
+      - name: Install Qt 5.15 (Homebrew)
+        if: matrix.qt == 'homebrew'
+        run: |
+          brew install qt@5
+          echo "$(brew --prefix qt@5)/bin" >> "$GITHUB_PATH"
+
+      - name: Install Qt 5.15.2 (official)
+        if: matrix.qt == 'official'
+        run: |
+          python3 -m pip install --user --break-system-packages aqtinstall || python3 -m pip install --user aqtinstall
+          python3 -m aqt install-qt mac desktop 5.15.2 clang_64 --outputdir "$HOME/Qt"
+          echo "$HOME/Qt/5.15.2/clang_64/bin" >> "$GITHUB_PATH"
+
+      - name: Metal toolchain
+        run: |
+          xcodebuild -version
+          if ! xcrun -sdk macosx metal -v >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain || true
+          fi
+          xcrun -sdk macosx metal -v
+
+      - name: Build
+        run: |
+          qmake -v
+          mkdir build && cd build
+          qmake ../OpenSoundMeter.pro CONFIG+=release CONFIG-=debug
+          make -j"$(sysctl -n hw.ncpu)"
+          test -x OpenSoundMeter.app/Contents/MacOS/OpenSoundMeter
+          lipo -info OpenSoundMeter.app/Contents/MacOS/OpenSoundMeter
+
+      - name: Bundle Qt and sign
+        working-directory: build
+        run: |
+          macdeployqt OpenSoundMeter.app -qmldir=../qml -always-overwrite
+          APP=OpenSoundMeter.app
+          FW=$APP/Contents/Frameworks
+          machos() {
+            find "$APP" -type f | while IFS= read -r f; do
+              if file "$f" | grep -q 'Mach-O'; then echo "$f"; fi
+            done
+          }
+          # what a file loads; a dylib's own install name (LC_ID_DYLIB), which
+          # otool -L lists first and which never loads anything, is left out
+          deps() {
+            local self; self="$(otool -D "$1" | tail -n +2)"
+            otool -L "$1" | tail -n +2 | awk '{print $1}' | grep -vxF "${self:-<none>}" || true
+          }
+
+          # macdeployqt doesn't follow @rpath dependencies of the libraries it
+          # copies (Homebrew's libbrotlidec -> @rpath/libbrotlicommon.1.dylib).
+          # Copy them in and point the references at the bundled copy; repeat
+          # until nothing new turns up.
+          brew_prefix="$(brew --prefix 2>/dev/null || true)"
+          while :; do
+            added=0
+            while IFS= read -r f; do
+              while IFS= read -r dep; do
+                case "$dep" in @rpath/*/*) continue;; @rpath/*) ;; *) continue;; esac
+                name="${dep#@rpath/}"
+                if [ ! -e "$FW/$name" ]; then
+                  src=""
+                  for d in "$brew_prefix/lib" "$brew_prefix"/opt/*/lib; do
+                    if [ -e "$d/$name" ]; then src="$d/$name"; break; fi
+                  done
+                  if [ -z "$src" ]; then echo "::error::${f#$APP/} needs $dep, not found"; exit 1; fi
+                  echo "bundling $src (needed by ${f#$APP/})"
+                  cp -L "$src" "$FW/$name"
+                  chmod u+w "$FW/$name"
+                  install_name_tool -id "@executable_path/../Frameworks/$name" "$FW/$name"
+                  added=1
+                fi
+                install_name_tool -change "$dep" "@executable_path/../Frameworks/$name" "$f"
+              done < <(deps "$f")
+            done < <(machos)
+            if [ "$added" = 0 ]; then break; fi
+          done
+
+          # every reference has to resolve to a file inside the app, or to macOS
+          bad=0
+          while IFS= read -r f; do
+            while IFS= read -r dep; do
+              case "$dep" in
+                /usr/lib/*|/System/*) continue;;
+                @rpath/*)           p="$FW/${dep#@rpath/}";;
+                @executable_path/*) p="$APP/Contents/MacOS/${dep#@executable_path/}";;
+                @loader_path/*)     p="$(dirname "$f")/${dep#@loader_path/}";;
+                *)                  p="";;
+              esac
+              if [ -z "$p" ] || [ ! -e "$p" ]; then
+                echo "::error::${f#$APP/} -> $dep does not resolve inside the app"; bad=1
+              fi
+            done < <(deps "$f")
+          done < <(machos)
+          test "$bad" = 0
+          echo "main executable rpaths:"
+          otool -l "$APP/Contents/MacOS/OpenSoundMeter" | awk '/LC_RPATH/ {getline; getline; print "  " $2}'
+          # Ad-hoc signature (no Apple developer account). Apple Silicon refuses to
+          # load any library without a valid signature, and macdeployqt's path
+          # rewriting invalidates the signatures Homebrew ships. codesign --deep
+          # doesn't reach the loose dylibs in PlugIns/*/, so sign every Mach-O
+          # file inside-out, then the frameworks, then the app.
+          macho=()
+          while IFS= read -r f; do
+            if file "$f" | grep -q 'Mach-O'; then macho+=("$f"); fi
+          done < <(find OpenSoundMeter.app/Contents -type f ! -path '*/Contents/MacOS/*')
+          for f in "${macho[@]}"; do codesign --force --sign - "$f"; done
+          for fw in OpenSoundMeter.app/Contents/Frameworks/*.framework; do
+            if [ -e "$fw" ]; then codesign --force --sign - "$fw"; fi
+          done
+          codesign --force --sign - --entitlements ../info.entitlements OpenSoundMeter.app
+          # every library has to check out on its own, not just the bundle
+          bad=0
+          for f in "${macho[@]}" OpenSoundMeter.app/Contents/Frameworks/*.framework; do
+            case "$f" in *.framework/*) continue;; esac   # checked via its framework
+            [ -e "$f" ] || continue
+            codesign --verify --strict "$f" || { echo "::error::$f: invalid signature"; bad=1; }
+          done
+          test "$bad" = 0
+          codesign --verify --deep --strict --verbose=2 OpenSoundMeter.app
+
+      - name: Package dmg
+        working-directory: build
+        run: |
+          VERSION="$(git describe --tags --always)"
+          NAME="OpenSoundMeter-${VERSION}-macOS-${{ matrix.arch }}"
+          mkdir dmg && cp -R OpenSoundMeter.app dmg/ && ln -s /Applications dmg/Applications
+          # hdiutil on hosted runners intermittently fails with "Resource busy"
+          for attempt in 1 2 3 4 5; do
+            hdiutil create -volname "Open Sound Meter" -srcfolder dmg -ov -format UDZO "$NAME.dmg" && break
+            [ "$attempt" = 5 ] && exit 1
+            echo "hdiutil failed (attempt $attempt), retrying"; sleep $((attempt * 5))
+          done
+          echo "DMG_NAME=$NAME" >> "$GITHUB_ENV"
+
+      - name: Smoke test (launch for 15 s without the build machine's Qt)
+        working-directory: build
+        run: |
+          set +e
+          # hide the Qt the app was built against, as on a user's Mac
+          if [ "${{ matrix.qt }}" = homebrew ]; then
+            mv "$(brew --prefix)/Cellar/qt@5" "$RUNNER_TEMP/qt-hidden"
+          else
+            mv "$HOME/Qt" "$RUNNER_TEMP/qt-hidden"
+          fi
+          ./OpenSoundMeter.app/Contents/MacOS/OpenSoundMeter > run.log 2>&1 &
+          pid=$!
+          for i in $(seq 15); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+          if kill -0 "$pid" 2>/dev/null; then
+            echo "still running after 15 s"; kill "$pid"; wait "$pid" 2>/dev/null; status=0
+          else
+            wait "$pid"; status=$?
+            echo "::error::OpenSoundMeter exited during startup with status $status"
+          fi
+          echo "---- app output ----"
+          tail -n 80 run.log
+          if [ "$status" != 0 ]; then
+            echo "---- why Qt plugins failed to load (QT_DEBUG_PLUGINS) ----"
+            QT_DEBUG_PLUGINS=1 ./OpenSoundMeter.app/Contents/MacOS/OpenSoundMeter > debug.log 2>&1 &
+            dpid=$!
+            for i in $(seq 10); do kill -0 "$dpid" 2>/dev/null || break; sleep 1; done
+            kill "$dpid" 2>/dev/null; wait "$dpid" 2>/dev/null
+            grep -iE 'cannot load|dlopen|not valid|signature|library not loaded|incompatible|mismatch|symbol not found' debug.log | head -n 40
+            echo "---- crash report ----"
+            sleep 5   # ReportCrash writes the report asynchronously
+            report="$(ls -t "$HOME"/Library/Logs/DiagnosticReports/OpenSoundMeter* 2>/dev/null | head -n 1)"
+            if [ -z "$report" ]; then
+              echo "no crash report found"
+            else
+              python3 - "$report" <<'EOF'
+          import json, sys
+          text = open(sys.argv[1]).read()
+          try:
+              report = json.loads(text.partition("\n")[2])
+          except ValueError:
+              print(text[:20000]); sys.exit()
+          for key in ("exception", "termination", "asi"):
+              if key in report:
+                  print(key, json.dumps(report[key], indent=1)[:4000])
+          images = report.get("usedImages", [])
+          threads = report.get("threads", [])
+          if threads:
+              for frame in threads[report.get("faultingThread", 0)].get("frames", [])[:40]:
+                  i = frame.get("imageIndex")
+                  name = images[i].get("name", "?") if i is not None and i < len(images) else "?"
+                  print(f"  {name:32} {frame.get('symbol', hex(frame.get('imageOffset', 0)))}")
+          EOF
+            fi
+          fi
+          exit "$status"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.DMG_NAME }}
+          path: build/${{ env.DMG_NAME }}.dmg
+          if-no-files-found: error

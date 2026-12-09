@@ -17,16 +17,20 @@
  */
 
 #include "integration_tree.h"
+#include <QtGlobal>
 
 namespace math {
 
 integration_tree::integration_tree(std::size_t size, std::size_t depth) : m_size(size)
 {
+    Q_ASSERT((std::size_t{1} << depth) >= size);
     data.resize(depth);
     for (std::size_t i = 0; i < depth; ++i) {
-        data[i].reserve(std::pow(2, depth - i));
+        // nodes keep pointers to their children: the level must never reallocate
+        const std::size_t count = std::size_t{1} << (depth - i);
+        data[i].reserve(count);
 
-        for (std::size_t j = 0; j < data[i].capacity(); ++j) {
+        for (std::size_t j = 0; j < count; ++j) {
             if (i == 0) {
                 data[i].emplace_back();
             } else {
